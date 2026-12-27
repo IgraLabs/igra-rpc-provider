@@ -1,4 +1,5 @@
 use once_cell::sync::Lazy;
+use serde_json::Value;
 use std::collections::HashSet;
 
 /// A global whitelist of allowed JSON-RPC methods.
@@ -82,9 +83,40 @@ pub fn is_write_method(method: &str) -> bool {
         || method.starts_with("admin_")
 }
 
+/// Tracers built into the execution client. Names are matched exactly.
+/// Recheck this list when the execution client is upgraded.
+const BUILT_IN_TRACERS: [&str; 7] = [
+    "4byteTracer",
+    "callTracer",
+    "erc7562Tracer",
+    "flatCallTracer",
+    "muxTracer",
+    "noopTracer",
+    "prestateTracer",
+];
+
+/// Check if a debug request selects a tracer that is not built into the execution client.
+///
+/// Every top-level parameter is checked, not only the options slot: the execution client accepts
+/// both positional and named parameters, and the slot differs between methods.
+pub fn has_custom_tracer(method: &str, params: &Value) -> bool {
+    fn is_custom(param: &Value) -> bool {
+        matches!(param.get("tracer"), Some(Value::String(name))
+            if !BUILT_IN_TRACERS.contains(&name.as_str()))
+    }
+
+    method.starts_with("debug_")
+        && match params {
+            Value::Array(values) => values.iter().any(is_custom),
+            Value::Object(named) => named.values().any(is_custom),
+            _ => false,
+        }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn test_is_write_method_eth_send_raw_transaction() {
@@ -129,5 +161,95 @@ mod tests {
         assert!(!is_write_method("personal")); // Just the prefix
         assert!(!is_write_method("admin")); // Just the prefix
         assert!(!is_write_method("eth_personal_sign")); // Not starting with personal_
+    }
+
+    #[test]
+    fn test_has_custom_tracer() {
+        // The last `tracer` wins when the key is repeated, so the parsed value is what counts.
+        let repeated_key: Value =
+            serde_json::from_str(r#"["0x00", {"tracer": "callTracer", "tracer": "customTracer"}]"#)
+                .expect("valid JSON");
+
+        let rejected = [
+            (
+                "debug_traceTransaction",
+                json!(["0x00", {"tracer": "customTracer"}]),
+            ),
+            (
+                "debug_traceTransaction",
+                json!({"tx_hash": "0x00", "opts": {"tracer": "customTracer"}}),
+            ),
+            (
+                "debug_traceCall",
+                json!([{}, "latest", {"tracer": "customTracer"}]),
+            ),
+            (
+                "debug_traceCall",
+                json!({"request": {}, "opts": {"tracer": "customTracer"}}),
+            ),
+            (
+                "debug_traceTransaction",
+                json!(["0x00", {"tracer": "calltracer"}]),
+            ),
+            (
+                "debug_traceTransaction",
+                json!(["0x00", {"tracer": " callTracer"}]),
+            ),
+            ("debug_traceTransaction", json!(["0x00", {"tracer": ""}])),
+            ("debug_traceTransaction", repeated_key),
+            // Not on the whitelist today. The rule covers all debug methods.
+            (
+                "debug_traceBlockByNumber",
+                json!(["latest", {"tracer": "customTracer"}]),
+            ),
+        ];
+        for (method, params) in rejected {
+            assert!(has_custom_tracer(method, &params), "{method} {params}");
+        }
+
+        for name in [
+            "4byteTracer",
+            "callTracer",
+            "erc7562Tracer",
+            "flatCallTracer",
+            "muxTracer",
+            "noopTracer",
+            "prestateTracer",
+        ] {
+            let params = json!(["0x00", {"tracer": name}]);
+            assert!(
+                !has_custom_tracer("debug_traceTransaction", &params),
+                "{name}"
+            );
+        }
+
+        let allowed = [
+            ("debug_traceTransaction", json!(["0x00"])),
+            ("debug_traceTransaction", json!(["0x00", null])),
+            ("debug_traceTransaction", json!(["0x00", {}])),
+            ("debug_traceTransaction", json!(["0x00", {"tracer": null}])),
+            (
+                "debug_traceCall",
+                json!({"request": {}, "opts": {"tracer": "callTracer"}}),
+            ),
+            // Not a tracer name: the execution client reads these as something else.
+            (
+                "debug_traceTransaction",
+                json!(["0x00", {"tracer": {"callTracer": null}}]),
+            ),
+            (
+                "debug_traceTransaction",
+                json!(["0x00", {"Tracer": "customTracer"}]),
+            ),
+            (
+                "debug_traceTransaction",
+                json!(["0x00", {"config": {"tracer": "customTracer"}}]),
+            ),
+            // Not a debug method.
+            ("eth_call", json!([{"tracer": "customTracer"}, "latest"])),
+        ];
+        for (method, params) in allowed {
+            assert!(!has_custom_tracer(method, &params), "{method} {params}");
+        }
     }
 }

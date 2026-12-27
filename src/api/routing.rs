@@ -97,7 +97,8 @@ fn log_incoming_request(ctx: &RequestContext) {
     }
 }
 
-/// Validate request authorization using whitelist if enabled and check read-only mode
+/// Validate request authorization using whitelist if enabled, check read-only mode, and reject
+/// custom tracers
 fn validate_request_authorization(
     state: &Arc<AppState>,
     req: &RpcRequest,
@@ -115,6 +116,16 @@ fn validate_request_authorization(
     if state.config.security.is_read_only() && whitelist::is_write_method(&ctx.method) {
         error!(method = %ctx.method, "Write method attempted in read-only mode");
         return Some(AppError::ReadOnlyMode.to_json_rpc_error(req.id.clone()));
+    }
+
+    // Only built-in tracers are supported, whether or not the whitelist is enabled
+    if whitelist::has_custom_tracer(&ctx.method, &req.params) {
+        warn!(method = %ctx.method, "Custom tracer rejected");
+        return Some(json_rpc_error(
+            req.id.clone(),
+            -32602,
+            "Invalid params: only built-in tracers are supported",
+        ));
     }
 
     None
@@ -144,7 +155,7 @@ async fn route_request_to_service(
     }
 }
 
-/// Validate a request's authorization (whitelist + read-only) without routing it.
+/// Validate a request's authorization (whitelist + read-only + tracer) without routing it.
 /// Returns an error Value if the request should be rejected, None if it's allowed.
 /// Used by the WS handler to validate subscription methods before forwarding to reth.
 pub(crate) fn validate_request(state: &Arc<AppState>, req: &RpcRequest) -> Option<Value> {

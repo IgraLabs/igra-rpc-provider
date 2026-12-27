@@ -874,11 +874,12 @@ mod tests {
             addr
         }
 
-        /// Serve the real router on an ephemeral port. The returned receiver keeps the transaction
-        /// channel open; read-only mode means this test never uses it.
+        /// Serve the RPC route (HTTP and WebSocket) on an ephemeral port. The returned receiver
+        /// keeps the transaction channel open; no test here submits a transaction.
         async fn spawn_provider(
             el_url: String,
             el_ws_url: String,
+            security: SecurityConfig,
         ) -> (SocketAddr, mpsc::Receiver<TransactionRequest>) {
             let gas = GasConfig::default();
             let mut proxy = ProxyConfig::with_el_url(el_url.clone());
@@ -893,10 +894,7 @@ mod tests {
                     wallet_daemon_uri: String::new(),
                     to_address: String::new(),
                 },
-                security: SecurityConfig {
-                    enable_whitelist: false,
-                    read_only: true,
-                },
+                security,
                 mining: MiningConfig::default(),
                 lane: LaneConfig::disabled(),
                 gas: gas.clone(),
@@ -915,7 +913,10 @@ mod tests {
             ));
 
             let app = Router::new()
-                .route("/", get(handle_ws_upgrade))
+                .route(
+                    "/",
+                    get(handle_ws_upgrade).post(crate::api::rpc::handle_rpc),
+                )
                 .with_state(state);
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
@@ -945,8 +946,15 @@ mod tests {
             let (release, _keep_alive) = watch::channel(false);
             let upstream = spawn_counting_upstream(Arc::clone(&activity), release.clone()).await;
             let ws_upstream = spawn_idle_ws_upstream().await;
-            let (provider, _transaction_receiver) =
-                spawn_provider(format!("http://{upstream}"), format!("ws://{ws_upstream}")).await;
+            let (provider, _transaction_receiver) = spawn_provider(
+                format!("http://{upstream}"),
+                format!("ws://{ws_upstream}"),
+                SecurityConfig {
+                    enable_whitelist: false,
+                    read_only: true,
+                },
+            )
+            .await;
 
             let (mut client, _response) =
                 tokio_tungstenite::connect_async(format!("ws://{provider}/"))
@@ -1016,6 +1024,143 @@ mod tests {
                 BATCH,
                 "every request reaches the upstream exactly once"
             );
+        }
+
+        /// The rule does not depend on the whitelist or on read-only mode, so both are covered.
+        #[tokio::test]
+        async fn custom_tracer_is_rejected_on_every_transport() {
+            use wiremock::matchers::method;
+            use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+            let trace_transaction = |id: u64, tracer: &str| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "debug_traceTransaction",
+                    "params": ["0x00", {"tracer": tracer}]
+                })
+            };
+            let trace_call_named = |id: u64, tracer: &str| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "debug_traceCall",
+                    "params": {"request": {}, "opts": {"tracer": tracer}}
+                })
+            };
+            let block_number = |id: u64| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "eth_blockNumber",
+                    "params": []
+                })
+            };
+            let forwarded = |id: u64| json!({"jsonrpc": "2.0", "id": id, "result": id});
+            let rejected = |id: u64| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid params: only built-in tracers are supported"
+                    }
+                })
+            };
+
+            for (enable_whitelist, read_only) in [(true, false), (false, true)] {
+                let upstream = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(|request: &Request| {
+                        let body: Value = request.body_json().expect("upstream body is JSON");
+                        ResponseTemplate::new(200).set_body_json(
+                            json!({"jsonrpc": "2.0", "id": body["id"], "result": body["id"]}),
+                        )
+                    })
+                    .mount(&upstream)
+                    .await;
+                let ws_upstream = spawn_idle_ws_upstream().await;
+                let (provider, _transaction_receiver) = spawn_provider(
+                    upstream.uri(),
+                    format!("ws://{ws_upstream}"),
+                    SecurityConfig {
+                        enable_whitelist,
+                        read_only,
+                    },
+                )
+                .await;
+
+                // A system proxy must not intercept loopback traffic to the provider.
+                let http = reqwest::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .expect("HTTP client");
+                let (mut ws, _response) =
+                    tokio_tungstenite::connect_async(format!("ws://{provider}/"))
+                        .await
+                        .expect("client connects to provider");
+
+                for (over_ws, [single, built_in, custom, other]) in
+                    [(false, [1, 2, 3, 4]), (true, [5, 6, 7, 8])]
+                {
+                    let exchanges = [
+                        (trace_call_named(single, "customTracer"), rejected(single)),
+                        (
+                            json!([
+                                trace_call_named(built_in, "callTracer"),
+                                trace_transaction(custom, "customTracer"),
+                                block_number(other)
+                            ]),
+                            json!([forwarded(built_in), rejected(custom), forwarded(other)]),
+                        ),
+                    ];
+                    for (request, expected) in exchanges {
+                        let response: Value = if over_ws {
+                            ws.send(ClientMessage::Text(request.to_string()))
+                                .await
+                                .expect("client sends the request");
+                            let frame = tokio::time::timeout(TEST_TIMEOUT, ws.next())
+                                .await
+                                .expect("response arrives")
+                                .expect("stream is open")
+                                .expect("response frame");
+                            serde_json::from_str(frame.to_text().expect("text frame"))
+                                .expect("response is JSON")
+                        } else {
+                            http.post(format!("http://{provider}/"))
+                                .json(&request)
+                                .send()
+                                .await
+                                .expect("provider answers")
+                                .json()
+                                .await
+                                .expect("response is JSON")
+                        };
+                        assert_eq!(response, expected, "over_ws={over_ws}, request={request}");
+                    }
+                }
+
+                // Compare whole bodies: a rejected request must not reach the upstream in any
+                // form, and an allowed one must arrive unchanged.
+                let mut received: Vec<Value> = upstream
+                    .received_requests()
+                    .await
+                    .expect("request recording is on")
+                    .iter()
+                    .map(|request| request.body_json().expect("upstream body is JSON"))
+                    .collect();
+                received.sort_by_key(|body| body["id"].as_u64());
+                assert_eq!(
+                    received,
+                    [
+                        trace_call_named(2, "callTracer"),
+                        block_number(4),
+                        trace_call_named(6, "callTracer"),
+                        block_number(8)
+                    ],
+                    "enable_whitelist={enable_whitelist}, read_only={read_only}"
+                );
+            }
         }
     }
 }

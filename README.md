@@ -90,7 +90,7 @@ By default, the server listens on **`127.0.0.1:8535`**.
 ## 📡 JSON-RPC API
 
 ### **"Read-only" Requests (Proxy Mode)**
-All requests with the supported JSON-RPC methods, except `eth_sendRawTransaction`, are forwarded directly to the IGRA EL Client.
+All requests with the supported JSON-RPC methods, except `eth_sendRawTransaction`, are validated and then forwarded to the IGRA EL Client.
 It includes the following methods (the list is incomplete).
 - `eth_blockNumber`
 - `eth_call`
@@ -119,6 +119,12 @@ It includes the following methods (the list is incomplete).
   "id": 1
 }
 ```
+
+#### **Tracing Methods**
+`debug_traceTransaction` and `debug_traceCall` accept built-in tracers only. The `tracer` option may be omitted,
+`null`, or one of `4byteTracer`, `callTracer`, `erc7562Tracer`, `flatCallTracer`, `muxTracer`, `noopTracer`,
+`prestateTracer` (case-sensitive). Any other name returns error `-32602`, and the request is not forwarded.
+The check covers every parameter, not only the tracing options. In a batch, only the rejected item fails.
 
 ---
 
@@ -175,9 +181,9 @@ cargo test
 
 ## 🧰 JSON-RPC Error Codes
 
-App-specific errors returned by `eth_sendRawTransaction` and related write
-paths. Codes outside this table are passed through from the upstream EL
-client unmodified.
+App-specific errors returned by request validation, by `eth_sendRawTransaction`,
+and by related write paths. Codes outside this table are passed through from the
+upstream EL client unmodified.
 
 > **Mempool-accept semantics:** only **synchronous accept-path** errors reach the client —
 > request/format errors (`-32001`/`-32602`), the gas-fee floor (`-32602`,
@@ -207,6 +213,7 @@ client unmodified.
 | `-32014` | `UtxoExhausted`               | No funds available to send. Top up the wallet.                                                                   |
 | `-32015` | `RetryExhausted`              | Wallet daemon retry budget exceeded (typically chained UTXO exhaustion).                                         |
 | `-32016` | `LaneEnforcementFailed`       | KIP-21 invariant violated. Message names the failing class (`version`/`subnetwork`/`payload`/`prefix`). Full diagnostic — actual lane, expected lane, tx id — is in the server log at `warn!` level. The most common cause is `KASWALLET_SUBNETWORK_ID` not matching `IGRA_LANE_ID`. |
+| `-32602` | Invalid params                | Invalid transaction parameters or a fee below the floor in `eth_sendRawTransaction`, or a custom tracer in a debug method. |
 
 ---
 
