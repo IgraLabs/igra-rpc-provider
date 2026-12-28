@@ -146,7 +146,7 @@ graph TB
 - `rpc.rs`: HTTP JSON-RPC request handler (POST /)
 - `ws.rs`: WebSocket handler (GET / with upgrade) — subscriptions relay to reth WS, regular RPC calls go through shared routing
 - `health.rs`: Health check endpoint
-- Request validation (whitelist, read-only mode) and error formatting
+- Request validation (whitelist, read-only mode, tracer) and error formatting
 
 ### 2. Service Layer (`src/services/`)
 **Responsibility**: Business logic and domain operations
@@ -277,6 +277,7 @@ graph TB
 ### 1. Request Validation
 - **Method Whitelist**: Only allowed RPC methods are processed via SecurityConfig
 - **Read-Only Mode**: When enabled, blocks all write operations (eth_sendRawTransaction, personal_*, admin_*)
+- **Built-in Tracers Only**: Debug methods accept built-in tracers; custom tracers are rejected with `-32602`, regardless of the whitelist setting
 - **Input Validation**: All input parameters are validated
 - **Gas Price Enforcement**: Minimum gas price floor enforcement on eth_gasPrice
 
